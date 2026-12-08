@@ -90,6 +90,12 @@ function statusText(item: FileListItem) {
       if (item.etaMs !== undefined) {
         parts.push(`${formatDuration(item.etaMs)} left`);
       }
+      // Pulled from several devices at once: worth saying, since it is why
+      // the rate can be more than any one of them sends.
+      const sources = item.incomingTransfers?.length ?? 0;
+      if (sources > 1) {
+        parts.push(`From ${sources} devices`);
+      }
       if (item.passingOn !== undefined) {
         parts.push(passingOnText(item.passingOn));
       }
