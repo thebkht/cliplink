@@ -69,6 +69,16 @@ async function room(source: Uint8Array<ArrayBuffer>, seeders: Seeder[]) {
   return { peers, dave };
 }
 
+/**
+ * Lets offers already on the fake bus land. A seeder re-announces its offer
+ * from a zero-delay timer once its digest is ready, and a `waitFor` poll can
+ * see the digest before that timer fires; a peer added in between would hear
+ * that offer first, ahead of whatever order the test announces in.
+ */
+function offersLanded() {
+  return new Promise((resolve) => setTimeout(resolve, 20));
+}
+
 async function bytesOf(item: FileItem) {
   return new Uint8Array(await item.blob!.arrayBuffer());
 }
@@ -265,6 +275,146 @@ describe("parallel download", () => {
     assert.equal(dave.manager.resume(id), true);
     await waitFor(() => received(dave), 20_000);
     assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
+  });
+
+  it("can pause a parallel download whose first source can't resume", async () => {
+    bus = new FakeSignaling();
+    const source = randomBytes(8 * MB);
+    // Carol hashes blocks but can't resume; Alice and Bob can do everything.
+    const seeders = [
+      bus.addPeer("peer-carol", { limits: LIMITS, capabilities: ["blocks"] }),
+      bus.addPeer("peer-alice", { limits: LIMITS }),
+      bus.addPeer("peer-bob00", { limits: LIMITS }),
+    ];
+    for (const peer of seeders) {
+      peer.manager.offerFiles([new File([source], "big.bin")], { digest: true });
+    }
+    await waitFor(() => seeders.every((peer) => outgoing(peer).digest !== undefined), 10_000);
+    await offersLanded();
+    const dave = bus.addPeer("peer-dave0", { limits: LIMITS });
+    // Carol is heard first, so hers is the active source to begin with.
+    seeders[0].manager.announce();
+    await waitFor(() => incoming(dave).length === 1, 5_000);
+    seeders[1].manager.announce();
+    seeders[2].manager.announce();
+    await waitFor(() => incoming(dave)[0].sources?.length === 3, 5_000);
+    assert.equal(incoming(dave)[0].peerId, "peer-carol");
+
+    bus.net.pauseAfterBytes = 3 * MB;
+    const id = incoming(dave)[0].id;
+    dave.manager.request(id);
+    await waitFor(() => !bus.net.flowing, 10_000);
+    assert.equal(dave.manager.pause(id), true, "the sources in use can resume");
+    await waitFor(() => incoming(dave)[0].status === "paused", 5_000);
+    // Retained, not released. How much depends on which source delivered
+    // block 0 before the network paused, so the amount is not asserted.
+    assert.notEqual(incoming(dave)[0].resumableBytes, undefined, "kept the download");
+    assert.equal(incoming(dave)[0].sources![0].peerId, incoming(dave)[0].peerId);
+
+    bus.net.setFlowing(true);
+    assert.equal(dave.manager.resume(id), true);
+    await waitFor(() => received(dave), 20_000);
+    assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
+  });
+
+  it("keeps a source that can resume active when the active one leaves", async () => {
+    bus = new FakeSignaling();
+    const source = randomBytes(8 * MB);
+    const seeders = [
+      bus.addPeer("peer-carol", { limits: LIMITS, capabilities: ["blocks"] }),
+      bus.addPeer("peer-alice", { limits: LIMITS }),
+      bus.addPeer("peer-bob00", { limits: LIMITS }),
+    ];
+    for (const peer of seeders) {
+      peer.manager.offerFiles([new File([source], "big.bin")], { digest: true });
+    }
+    await waitFor(() => seeders.every((peer) => outgoing(peer).digest !== undefined), 10_000);
+    await offersLanded();
+    const dave = bus.addPeer("peer-dave0", { limits: LIMITS });
+    seeders[0].manager.announce();
+    await waitFor(() => incoming(dave).length === 1, 5_000);
+    seeders[1].manager.announce();
+    seeders[2].manager.announce();
+    await waitFor(() => incoming(dave)[0].sources?.length === 3, 5_000);
+
+    bus.net.pauseAfterBytes = 2 * MB;
+    const id = incoming(dave)[0].id;
+    dave.manager.request(id);
+    await waitFor(() => !bus.net.flowing, 10_000);
+    // The active source stops sharing. Carol, heard first, is next in line
+    // by arrival, but can't resume, so she must not take over.
+    const lead = bus.peers.get(incoming(dave)[0].peerId)!;
+    assert.notEqual(lead.id, "peer-carol");
+    lead.manager.revoke(outgoing(lead).id);
+    await waitFor(() => incoming(dave)[0].sources?.length === 2, 5_000);
+    assert.notEqual(incoming(dave)[0].peerId, "peer-carol");
+    assert.equal(dave.manager.pause(id), true);
+    await waitFor(() => incoming(dave)[0].status === "paused", 5_000);
+
+    bus.net.setFlowing(true);
+    assert.equal(dave.manager.resume(id), true);
+    await waitFor(() => received(dave), 20_000);
+    assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
+  });
+
+  it("lets a source wait idle longer than the stall timeout", async () => {
+    // Short stalls, small chunks: a held-back source trickles, and the other
+    // finishes its ranges early and has nothing to do for a while.
+    const limits = {
+      ...LIMITS,
+      // Far above the slow source's 150 ms gaps, far below the ~3 s the fast
+      // one sits idle: room for a loaded machine either way.
+      stallMs: 1_000,
+      chunkBytes: 16 * 1024,
+      bufferHighBytes: 32 * 1024,
+      bufferLowBytes: 8 * 1024,
+    };
+    bus = new FakeSignaling();
+    const source = randomBytes(3 * MB);
+    const seeders = ["peer-alice", "peer-bob00"].map((id) => {
+      const peer = bus.addPeer(id, { limits });
+      peer.manager.offerFiles([new File([source], "big.bin")], { digest: true });
+      return peer;
+    });
+    await waitFor(() => seeders.every((peer) => outgoing(peer).digest !== undefined), 10_000);
+    const dave = bus.addPeer("peer-dave0", { limits: { ...limits, minParallelBytes: 2 * MB } });
+    seeders[0].manager.announce();
+    await waitFor(() => incoming(dave).length === 1, 5_000);
+    seeders[1].manager.announce();
+    await waitFor(() => incoming(dave)[0].sources?.length === 2, 5_000);
+
+    bus.net.pauseAfterBytes = 64 * 1024;
+    dave.manager.request(incoming(dave)[0].id);
+    await waitFor(() => !bus.net.flowing, 10_000);
+    // The source holding the first range sends one flush every 150 ms: slow,
+    // but never stalled. The other one gets ahead and goes idle.
+    const slow = bus.peers.get(incoming(dave)[0].peerId)!;
+    const channel = slow.pcs().find((pc) => pc.channel)!.channel!;
+    channel.held = true;
+    const trickle = setInterval(() => {
+      channel.held = false;
+      channel.scheduleFlush();
+      setTimeout(() => {
+        channel.held = true;
+      }, 0);
+    }, 150);
+    try {
+      bus.net.setFlowing(true);
+      await waitFor(() => received(dave), 20_000);
+    } finally {
+      clearInterval(trickle);
+      channel.held = false;
+    }
+    assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
+    const fast = seeders.find((peer) => peer !== slow)!;
+    assert.equal(
+      bus.signals.some(
+        (signal) => signal.from === fast.id && signal.payload.type === "transfer-cancel",
+      ),
+      false,
+      "the idle source did not give up on its own",
+    );
+    await waitFor(() => outgoing(fast).completedTransfers === 1, 5_000);
   });
 
   it("cancels every source at once and reports it once", async () => {
