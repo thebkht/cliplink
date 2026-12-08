@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 (unreleased)
+
+- **A download pulls from several peers at once.** When two or more sources offer the same content and support the new `range` capability, a file of `limits.minParallelBytes` (32 MB) or more is fetched from up to `limits.maxSources` (3) of them in parallel, `limits.segmentBytes` (8 MB) at a time. Each source keeps one connection and is handed the next range over its own channel as it finishes one, so the handshake is paid once per peer. On by default; `maxSources: 1` turns it off.
+- **Sinks and stores are unchanged.** Blocks that arrive ahead of the write position wait in memory, bounded by `limits.maxBufferBytes` (64 MB): no source is given work further past it than that. Resume state is still a verified prefix.
+- **A source failing is not the download failing.** What it had not delivered is handed to the next free source, ahead of new work, with no notice. A peer that starts offering the file mid-download is brought in. When no source can go on, the download falls back to the single-source handoff from 1.3. `pause` and `cancel` stop every source together and report once.
+- **`FileItem.incomingTransfers`**: one `{ peerId, bytes, bytesPerSecond }` entry per peer a running download pulls from, mirroring `outgoingTransfers`. Cleared when the download ends. `bytesPerSecond` and `etaMs` are now summed across sources.
+- **The `range` capability** adds an optional `end` to `file-request`, and two channel messages: `{"t":"seg","b":end}` from the sender when a range is complete, and `{"t":"next","o":start,"e":end}` from the receiver asking for another. It requires `blocks`, `resume`, `flow` and `partial`.
+- New `limits`: `maxSources`, `segmentBytes`, `minParallelBytes`, `maxBufferBytes`. New export: `IncomingTransfer`.
+
+All additive. A peer without `range` is never sent a ranged request, and a download it takes part in runs from one source as before, so 1.3 and v1 peers interoperate exactly as they did.
+
 ## 1.3.0
 
 - **A device that has a file can pass it on.** With `keepReceived`, a finished download stays in the `resume` store instead of being deleted, and `seed(entries)` offers what the store holds — after a reload too — under a fresh offer id and the original digest. Nothing is hashed again, and the bytes are read back only when a peer asks. Seeded items are `seeded: true`.

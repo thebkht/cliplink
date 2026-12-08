@@ -14,6 +14,7 @@ import {
   type PeerId,
   type RtcCandidate,
 } from "./protocol.ts";
+import { createSegmentScheduler, type Segment, type SegmentScheduler } from "./segments.ts";
 
 export type FileItemStatus =
   | "offered"
@@ -79,6 +80,19 @@ export type OutgoingTransfer = {
   bytesPerSecond?: number;
   /** Estimated time left at `bytesPerSecond`, while transferring. */
   etaMs?: number;
+};
+
+/**
+ * One peer a download is pulling from right now. A parallel download pulls
+ * different parts of the file from several peers at once.
+ */
+export type IncomingTransfer = {
+  /** The device sending. */
+  peerId: PeerId;
+  /** Bytes received from it over this download, across every range it sent. */
+  bytes: number;
+  /** Smoothed receive rate from it, while transferring. */
+  bytesPerSecond?: number;
 };
 
 /**
@@ -150,6 +164,12 @@ export type FileItem = FileOffer & {
    * absent on incoming items — those report their own progress in `bytes`.
    */
   outgoingTransfers?: OutgoingTransfer[];
+  /**
+   * Per-source progress for a running download (incoming only), one entry per
+   * peer it is pulling from. More than one entry means a parallel download.
+   * Cleared when the download ends.
+   */
+  incomingTransfers?: IncomingTransfer[];
   /**
    * This device is passing on a file it received rather than one it chose to
    * share (outgoing only), as created by `seed`.
@@ -386,6 +406,19 @@ type Download = {
   closing: boolean;
   /** `close` or `abort` has been called. */
   settled: boolean;
+  /** Set while the download pulls from several peers at once. */
+  swarm: Swarm | null;
+};
+
+/** The parallel side of a download: who fetches what, and what waits in memory. */
+type Swarm = {
+  scheduler: SegmentScheduler;
+  /** Peers that failed this download; not asked again while it runs. */
+  excluded: Set<PeerId>;
+  /** Where the download stood when the swarm started. */
+  base: number;
+  /** Bytes arrived since, from every source; what `item.bytes` counts on top of `base`. */
+  arrived: number;
 };
 
 class CorruptBlockError extends Error {}
@@ -432,9 +465,29 @@ type Transfer = {
   flow: boolean;
   /** Resolves when a credit arrives, while the sender is waiting for room. */
   onCredit: (() => void) | null;
+  /** The offer this transfer asked for, or serves. */
+  sourceOfferId: string;
+  /** Both peers negotiated `range`: the channel carries one range after another. */
+  ranged: boolean;
+  /** Ranged: the range in flight. Null on the receiver while the transfer is idle. */
+  segment: Segment | null;
+  /** Bytes moved over the transfer's life, across ranges; what its rate is drawn from. */
+  moved: number;
+  /** Send side, ranged: bytes credited for ranges already finished. */
+  served: number;
+  /** Send side, ranged: resolves with the next range the receiver asks for, or null. */
+  onNext: ((range: Segment | null) => void) | null;
+  /** Send side, ranged: a `next` that arrived before the sender was waiting for it. */
+  pendingNext: Segment | null;
 };
 
 const DONE_MESSAGE = "done";
+/** Sender → receiver, ranged: this range is complete, `{"t":"seg","b":end}`. */
+const SEG_PREFIX = '{"t":"seg"';
+/** Receiver → sender, ranged: serve this range next, `{"t":"next","o":start,"e":end}`. */
+const NEXT_PREFIX = '{"t":"next"';
+/** Every capability a ranged transfer depends on, on both ends. */
+const RANGE_CAPS: readonly Capability[] = ["blocks", "resume", "flow", "partial", "range"];
 /** Receiver → sender, in blocks+flow mode: how many bytes are safely committed. */
 const CREDIT_PREFIX = '{"t":"credit"';
 /**
@@ -580,6 +633,51 @@ function parsePartMessage(raw: string) {
       (message.b as number) >= 0
     ) {
       return message.b as number;
+    }
+  } catch {
+    // not JSON
+  }
+  return null;
+}
+
+/** The in-band end of one range: `{"t":"seg","b":8388608}`. */
+function parseSegMessage(raw: string) {
+  try {
+    const message: unknown = JSON.parse(raw);
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "t" in message &&
+      message.t === "seg" &&
+      "b" in message &&
+      Number.isSafeInteger(message.b) &&
+      (message.b as number) > 0
+    ) {
+      return message.b as number;
+    }
+  } catch {
+    // not JSON
+  }
+  return null;
+}
+
+/** The receiver's request for another range: `{"t":"next","o":0,"e":8388608}`. */
+function parseNextMessage(raw: string): Segment | null {
+  try {
+    const message: unknown = JSON.parse(raw);
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "t" in message &&
+      message.t === "next" &&
+      "o" in message &&
+      "e" in message &&
+      Number.isSafeInteger(message.o) &&
+      Number.isSafeInteger(message.e) &&
+      (message.o as number) >= 0 &&
+      (message.e as number) > (message.o as number)
+    ) {
+      return { start: message.o as number, end: message.e as number };
     }
   } catch {
     // not JSON
@@ -906,6 +1004,7 @@ export function createFileTransferManager(
       pending: 0,
       closing: false,
       settled: false,
+      swarm: null,
     };
   }
 
@@ -937,31 +1036,58 @@ export function createFileTransferManager(
     item.bytesPerSecond = undefined;
     item.etaMs = undefined;
     item.verifiedBytes = undefined;
+    item.incomingTransfers = undefined;
   }
 
-  function sampleRate(transfer: Transfer, item: FileItem) {
+  /** Updates a receive transfer's smoothed rate from the bytes it has moved. */
+  function sampleRate(transfer: Transfer) {
     const now = Date.now();
     if (transfer.rateAt === 0) {
       transfer.rateAt = now;
-      transfer.rateBytes = transfer.received;
+      transfer.rateBytes = transfer.moved;
       return;
     }
     const elapsed = now - transfer.rateAt;
     if (elapsed < RATE_SAMPLE_MS) {
       return;
     }
-    const instant = ((transfer.received - transfer.rateBytes) * 1000) / elapsed;
+    const instant = ((transfer.moved - transfer.rateBytes) * 1000) / elapsed;
     transfer.rate =
       transfer.rate === 0
         ? instant
         : RATE_SMOOTHING * instant + (1 - RATE_SMOOTHING) * transfer.rate;
     transfer.rateAt = now;
-    transfer.rateBytes = transfer.received;
-    item.bytesPerSecond = Math.round(transfer.rate);
-    item.etaMs =
-      transfer.rate > 0
-        ? Math.round(((item.size - transfer.received) / transfer.rate) * 1000)
-        : undefined;
+    transfer.rateBytes = transfer.moved;
+  }
+
+  /**
+   * Rebuilds an incoming item's progress from its open receive transfers: how
+   * much has arrived, the rate summed across sources, the ETA at that rate,
+   * and what each source has sent.
+   */
+  function noteProgress(item: FileItem) {
+    const download = downloads.get(item.id);
+    const live = receiveTransfers(item.id);
+    if (download?.swarm) {
+      item.bytes = Math.min(item.size, download.swarm.base + download.swarm.arrived);
+    } else if (live.length === 1) {
+      item.bytes = live[0].received;
+    }
+    let total = 0;
+    item.incomingTransfers = live.map((transfer) => {
+      sampleRate(transfer);
+      total += transfer.rate;
+      const rate = Math.round(transfer.rate);
+      return {
+        peerId: transfer.remotePeer,
+        bytes: transfer.moved,
+        ...(rate > 0 && { bytesPerSecond: rate }),
+      };
+    });
+    if (total > 0) {
+      item.bytesPerSecond = Math.round(total);
+      item.etaMs = Math.round(((item.size - item.bytes) / total) * 1000);
+    }
   }
 
   /**
@@ -970,6 +1096,11 @@ export function createFileTransferManager(
    * best the sender knows is what it handed to the channel.
    */
   function deliveredBytes(transfer: Transfer) {
+    if (transfer.ranged && transfer.segment) {
+      // Ranges jump about the file, so an offset is not a count: add up what
+      // each finished range delivered, plus how far into this one it is.
+      return transfer.served + transfer.creditedBytes - transfer.segment.start;
+    }
     return transfer.flow ? transfer.creditedBytes : transfer.sentBytes;
   }
 
@@ -1110,6 +1241,8 @@ export function createFileTransferManager(
       transfer.stallTimer = null;
     }
     clearRestart(transfer);
+    transfer.onNext?.(null);
+    transfer.onNext = null;
     try {
       transfer.channel?.close();
       transfer.pc.close();
@@ -1167,6 +1300,56 @@ export function createFileTransferManager(
       return;
     }
 
+    const swarm = download.swarm;
+    if (swarm) {
+      // Whatever of its range had not arrived goes back to be fetched again.
+      // A transfer that was idle had nothing out, and a sender giving up on
+      // an idle channel says nothing against it.
+      const working = transfer.segment !== null;
+      swarm.arrived = Math.max(0, swarm.arrived - (transfer.received - transfer.blockStart));
+      swarm.scheduler.release(transfer.id);
+      if (download.verifiedBytes === item.size || download.closing) {
+        // Every byte is here: committing it is `finishReceive`'s, and one
+        // source going quiet now changes nothing.
+        return;
+      }
+      // One source of several failing is not the download failing: the others
+      // carry on, and its range goes to whichever is free first.
+      if (
+        code !== "paused" &&
+        code !== "canceled" &&
+        RESUMABLE.has(code) &&
+        receiveTransfers(item.id).length > 0
+      ) {
+        if (working) {
+          swarm.excluded.add(transfer.remotePeer);
+        }
+        pumpIdle(item, download);
+        fillSwarm(item, download);
+        if (!swarmStuck(item, download)) {
+          noteProgress(item);
+          emit();
+          return;
+        }
+      }
+      download.swarm = null;
+      stopReceives(item, message);
+    }
+    settleReceiveFailure(item, download, transfer, code, message);
+  }
+
+  /**
+   * Settles a download whose transfer has failed: keeps the verified prefix
+   * where it can be resumed, hands it to another peer where one has more, and
+   * otherwise reports the failure.
+   */
+  function settleReceiveFailure(
+    item: FileItem,
+    download: Download,
+    transfer: Transfer,
+    code: FailureCode,
+    message: string,
+  ) {
     // A sink that is already closing can't take more bytes, so it can't resume.
     const retain =
       transfer.blocks &&
@@ -1336,6 +1519,43 @@ export function createFileTransferManager(
   }
 
   /**
+   * Waits, without a stall timer, for the receiver to ask for another range:
+   * an idle source is the receiver's choice, made while it waits for slower
+   * peers to fill the gap before its buffer. A receiver that has gone away
+   * closes the channel, or is given up on after the ack timeout.
+   */
+  function waitForNext(transfer: Transfer) {
+    if (transfer.pendingNext) {
+      const next = transfer.pendingNext;
+      transfer.pendingNext = null;
+      return Promise.resolve<Segment | null>(next);
+    }
+    if (transfer.closed) {
+      return Promise.resolve<Segment | null>(null);
+    }
+    if (transfer.stallTimer !== null) {
+      clearTimeout(transfer.stallTimer);
+    }
+    transfer.stallTimer = setTimeout(() => finishSend(transfer, false), ACK_TIMEOUT_MS);
+    return new Promise<Segment | null>((resolve) => {
+      transfer.onNext = (range) => {
+        transfer.onNext = null;
+        resolve(range);
+      };
+    });
+  }
+
+  /** A range that starts on a block and ends on one, or at the end of the file. */
+  function validRange(range: Segment, size: number) {
+    return (
+      range.start % BLOCK_BYTES === 0 &&
+      range.start < range.end &&
+      range.end <= size &&
+      (range.end % BLOCK_BYTES === 0 || range.end === size)
+    );
+  }
+
+  /**
    * `source` is a Blob rather than a File because a seeded offer is served out
    * of the resume store, which hands back bytes and not a named file. Only
    * `slice` and `size` are used, and `File extends Blob`.
@@ -1349,26 +1569,64 @@ export function createFileTransferManager(
         ? Math.min(limits.chunkBytes, maxMessage)
         : limits.chunkBytes;
 
-    try {
-      if (transfer.blocks) {
-        for (let start = transfer.offset; start < source.size; start += BLOCK_BYTES) {
-          const block = new Uint8Array(
-            await source.slice(start, start + BLOCK_BYTES).arrayBuffer(),
-          );
-          const index = start / BLOCK_BYTES;
-          // Hashed already if this offer carries a digest.
-          const hash =
-            cachedHashes?.[index] ?? (await sha256Hex(block));
-          for (let offset = 0; offset < block.byteLength; offset += chunkSize) {
-            const chunk = block.buffer.slice(offset, offset + chunkSize);
-            if (!(await sendChunk(transfer, channel, chunk))) {
-              return;
-            }
+    /** Sends the blocks of `[from, to)`. False if the transfer ended. */
+    async function sendBlocks(from: number, to: number) {
+      for (let start = from; start < to; start += BLOCK_BYTES) {
+        const block = new Uint8Array(
+          await source.slice(start, Math.min(start + BLOCK_BYTES, to)).arrayBuffer(),
+        );
+        const index = start / BLOCK_BYTES;
+        // Hashed already if this offer carries a digest.
+        const hash = cachedHashes?.[index] ?? (await sha256Hex(block));
+        for (let offset = 0; offset < block.byteLength; offset += chunkSize) {
+          const chunk = block.buffer.slice(offset, offset + chunkSize);
+          if (!(await sendChunk(transfer, channel, chunk))) {
+            return false;
           }
-          const message = JSON.stringify({ t: "block", i: index, h: hash });
-          if (!(await sendChunk(transfer, channel, message))) {
+        }
+        const message = JSON.stringify({ t: "block", i: index, h: hash });
+        if (!(await sendChunk(transfer, channel, message))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    try {
+      if (transfer.ranged && transfer.segment) {
+        // One range after another, for as long as the receiver asks. A range
+        // past what this device holds is served up to there and ended with
+        // `part`, below, exactly as an unranged partial send would end.
+        let range: Segment | null = transfer.segment;
+        while (range) {
+          const stop = Math.min(range.end, source.size);
+          if (!(await sendBlocks(range.start, stop))) {
             return;
           }
+          if (stop < range.end) {
+            break;
+          }
+          if (!(await sendChunk(transfer, channel, JSON.stringify({ t: "seg", b: range.end })))) {
+            return;
+          }
+          range = await waitForNext(transfer);
+          if (!range) {
+            return;
+          }
+          if (!validRange(range, item?.size ?? source.size)) {
+            failTransfer(transfer, "corrupt", true);
+            return;
+          }
+          touch(transfer);
+          // Credits restart with the range: they are offsets into it.
+          transfer.served += transfer.creditedBytes - transfer.segment.start;
+          transfer.segment = range;
+          transfer.sentBytes = range.start;
+          transfer.creditedBytes = range.start;
+        }
+      } else if (transfer.blocks) {
+        if (!(await sendBlocks(transfer.offset, source.size))) {
+          return;
         }
       } else {
         for (let offset = 0; offset < source.size; ) {
@@ -1383,8 +1641,9 @@ export function createFileTransferManager(
         }
       }
       // Everything this device holds, which is not everything there is: the
-      // receiver keeps it and picks the rest up from another peer.
-      const short = item !== undefined && source.size < item.size;
+      // receiver keeps it and picks the rest up from another peer. A ranged
+      // send only gets here by running out.
+      const short = transfer.ranged || (item !== undefined && source.size < item.size);
       const end = short
         ? JSON.stringify({ t: "part", b: source.size })
         : DONE_MESSAGE;
@@ -1412,7 +1671,8 @@ export function createFileTransferManager(
     role: Transfer["role"],
     remotePeer: PeerId,
     itemId: string,
-    setup: Pick<Transfer, "download" | "blocks" | "offset" | "flow">,
+    setup: Pick<Transfer, "download" | "blocks" | "offset" | "flow" | "sourceOfferId"> &
+      Partial<Pick<Transfer, "ranged" | "segment">>,
   ): Transfer {
     const base = {
       id,
@@ -1440,6 +1700,12 @@ export function createFileTransferManager(
       creditedBytes: setup.offset,
       flow: setup.flow,
       onCredit: null,
+      ranged: setup.ranged ?? false,
+      segment: setup.segment ?? null,
+      moved: 0,
+      served: 0,
+      onNext: null,
+      pendingNext: null,
     };
     return { ...base, pc: createPeerConnection(base) };
   }
@@ -1510,22 +1776,61 @@ export function createFileTransferManager(
     return beginReceive(item, download, true);
   }
 
-  /**
-   * Opens the connection for a download that already has its sink, and tells
-   * the sender where to start. `keepOnFailure` is set when the sink holds a
-   * prefix worth keeping if signaling turns out to be down.
-   */
-  function beginReceive(item: FileItem, download: Download, keepOnFailure: boolean) {
-    const blocks = hasCap("blocks", item.caps);
-    const flow = blocks && hasCap("flow", item.caps);
-    const offset = download.verifiedBytes;
+  /** A source every ranged transfer can be opened to. */
+  function rangeCapable(source: ItemSource) {
+    return RANGE_CAPS.every((cap) => hasCap(cap, source.caps));
+  }
 
-    const transferId = createId();
-    const transfer = newTransfer(transferId, "receive", item.peerId, item.id, {
+  /** Receive transfers of an item that are still open. */
+  function receiveTransfers(itemId: string) {
+    return [...transfers.values()].filter(
+      (transfer) => transfer.itemId === itemId && transfer.role === "receive" && !transfer.closed,
+    );
+  }
+
+  /**
+   * Whether to pull this download from several peers at once: a file large
+   * enough to be worth the extra handshakes, and at least two peers that have
+   * more of it than this device and can serve it a range at a time.
+   */
+  function canSwarm(item: FileItem, download: Download) {
+    if (limits.maxSources < 2 || item.size < limits.minParallelBytes) {
+      return false;
+    }
+    const tried = handoffs.get(item.id)?.tried;
+    const usable = (item.sources ?? []).filter(
+      (source) =>
+        rangeCapable(source) &&
+        source.have > download.verifiedBytes &&
+        !tried?.has(source.peerId),
+    );
+    return usable.length >= 2;
+  }
+
+  /**
+   * Opens one receive transfer: a connection to `source`, and a request for
+   * the file from `offset` — or, ranged, for `segment` only, with the channel
+   * kept open for more. False when the request could not be sent.
+   */
+  function openReceive(
+    item: FileItem,
+    download: Download,
+    source: { peerId: PeerId; offerId: string },
+    segment: Segment | null,
+    transferId = createId(),
+  ) {
+    const blocks = hasCap("blocks", item.caps) || segment !== null;
+    const flow = blocks && (hasCap("flow", item.caps) || segment !== null);
+    const offset = segment ? segment.start : download.verifiedBytes;
+
+    const transfer = newTransfer(transferId, "receive", source.peerId, item.id, {
       download,
       blocks,
       flow,
       offset,
+      sourceOfferId: source.offerId,
+      ranged: segment !== null,
+      segment,
     });
     transfer.pc.addEventListener("datachannel", (event) => {
       attachReceiveChannel(transfer, event.channel);
@@ -1533,20 +1838,165 @@ export function createFileTransferManager(
 
     const signal: FileSignal = {
       type: "file-request",
-      offerId: item.offerId,
+      offerId: source.offerId,
       transferId,
       ...(selfCaps.length > 0 && { caps: selfCaps }),
       ...(offset > 0 && { offset }),
+      ...(segment && { end: segment.end }),
     };
-    if (!sendSignal(signal, item.peerId)) {
+    if (!sendSignal(signal, source.peerId)) {
       closeTransfer(transfer);
+      return false;
+    }
+    transfers.set(transferId, transfer);
+    touch(transfer);
+    return true;
+  }
+
+  /**
+   * Opens ranged transfers to sources the download isn't using yet, up to
+   * `limits.maxSources`, for as long as there is work they can take. Returns
+   * how many it opened.
+   */
+  function fillSwarm(item: FileItem, download: Download) {
+    const swarm = download.swarm;
+    if (!swarm || download.settled) {
+      return 0;
+    }
+    const live = receiveTransfers(item.id);
+    const busy = new Set(live.map((transfer) => transfer.remotePeer));
+    const candidates = (item.sources ?? [])
+      .filter(
+        (source) =>
+          rangeCapable(source) &&
+          !busy.has(source.peerId) &&
+          !swarm.excluded.has(source.peerId) &&
+          source.have > swarm.scheduler.head,
+      )
+      .sort((left, right) => right.have - left.have);
+    let opened = 0;
+    for (const source of candidates) {
+      if (live.length + opened >= limits.maxSources) {
+        break;
+      }
+      const transferId = createId();
+      const segment = swarm.scheduler.take(transferId, source.have);
+      if (!segment) {
+        // This one holds too little to help right now; another may hold more.
+        continue;
+      }
+      if (openReceive(item, download, source, segment, transferId)) {
+        busy.add(source.peerId);
+        opened += 1;
+      } else {
+        swarm.scheduler.release(transferId);
+      }
+    }
+    return opened;
+  }
+
+  /** What `peerId` holds of an item, under the offer a transfer asked for. */
+  function haveOf(item: FileItem, transfer: Transfer) {
+    return (
+      item.sources?.find(
+        (source) =>
+          source.peerId === transfer.remotePeer && source.offerId === transfer.sourceOfferId,
+      )?.have ?? 0
+    );
+  }
+
+  /** Gives each idle ranged transfer of an item its next range, where there is one. */
+  function pumpIdle(item: FileItem, download: Download) {
+    const swarm = download.swarm;
+    if (!swarm || download.settled) {
+      return;
+    }
+    for (const transfer of receiveTransfers(item.id)) {
+      if (
+        !transfer.ranged ||
+        transfer.segment ||
+        transfer.finishing ||
+        transfer.channel?.readyState !== "open"
+      ) {
+        continue;
+      }
+      const segment = swarm.scheduler.take(transfer.id, haveOf(item, transfer));
+      if (!segment) {
+        continue;
+      }
+      transfer.segment = segment;
+      transfer.offset = segment.start;
+      transfer.received = segment.start;
+      transfer.blockStart = segment.start;
+      transfer.blockParts = [];
+      transfer.blockReceived = 0;
+      transfer.channel.send(JSON.stringify({ t: "next", o: segment.start, e: segment.end }));
+      touch(transfer);
+    }
+  }
+
+  /**
+   * True when a parallel download can't move: nobody holds a range, and
+   * neither an idle transfer nor a new source could take one. What is left is
+   * then beyond everything the live sources hold, and the download falls back
+   * to the ordinary handoff.
+   */
+  function swarmStuck(item: FileItem, download: Download) {
+    const swarm = download.swarm;
+    return (
+      swarm !== null &&
+      download.verifiedBytes < item.size &&
+      swarm.scheduler.owners().length === 0
+    );
+  }
+
+  /** Stops every receive transfer of an item, telling each sender why. */
+  function stopReceives(item: FileItem, reason: string) {
+    for (const transfer of receiveTransfers(item.id)) {
+      sendSignal(
+        { type: "transfer-cancel", transferId: transfer.id, reason },
+        transfer.remotePeer,
+      );
+      closeTransfer(transfer);
+    }
+  }
+
+  /**
+   * Opens the connection for a download that already has its sink, and tells
+   * the sender where to start — or, with several peers able to serve ranges,
+   * opens one to each. `keepOnFailure` is set when the sink holds a prefix
+   * worth keeping if signaling turns out to be down.
+   */
+  function beginReceive(item: FileItem, download: Download, keepOnFailure: boolean) {
+    const offset = download.verifiedBytes;
+    let opened: boolean;
+    if (canSwarm(item, download)) {
+      download.swarm = {
+        scheduler: createSegmentScheduler({
+          size: item.size,
+          head: offset,
+          segmentBytes: limits.segmentBytes,
+          maxBufferBytes: limits.maxBufferBytes,
+        }),
+        excluded: new Set(handoffs.get(item.id)?.tried),
+        base: offset,
+        arrived: 0,
+      };
+      opened = fillSwarm(item, download) > 0;
+      if (!opened) {
+        download.swarm = null;
+      }
+    } else {
+      download.swarm = null;
+      opened = openReceive(item, download, { peerId: item.peerId, offerId: item.offerId }, null);
+    }
+    if (!opened) {
       if (!keepOnFailure) {
         releaseDownload(item.id);
       }
       return false;
     }
 
-    transfers.set(transferId, transfer);
     item.status = "connecting";
     item.bytes = offset;
     item.error = undefined;
@@ -1556,10 +2006,9 @@ export function createFileTransferManager(
     item.resumableBytes = undefined;
     clearRate(item);
     // Resuming, or handed to another source: what is written carries over.
-    if (blocks && offset > 0) {
+    if (hasCap("blocks", item.caps) && offset > 0) {
       item.verifiedBytes = offset;
     }
-    touch(transfer);
     emit();
     return true;
   }
@@ -1798,12 +2247,25 @@ export function createFileTransferManager(
       );
       return;
     }
+    const ranged =
+      request.end !== undefined && RANGE_CAPS.every((cap) => hasCap(cap, request.caps));
+    const segment = ranged ? { start: offset, end: request.end! } : null;
+    if (segment && !validRange(segment, item.size)) {
+      sendSignal(
+        { type: "transfer-cancel", transferId, reason: "Can't serve that range." },
+        from,
+      );
+      return;
+    }
 
     const transfer = newTransfer(transferId, "send", from, id, {
       download: null,
       blocks,
       flow,
       offset,
+      sourceOfferId: offerId,
+      ranged,
+      segment,
     });
     transfers.set(transferId, transfer);
     item.activeTransfers += 1;
@@ -1825,6 +2287,17 @@ export function createFileTransferManager(
     channel.addEventListener("message", (event) => {
       if (event.data === ACK_MESSAGE) {
         finishSend(transfer, true);
+        return;
+      }
+      if (transfer.ranged && typeof event.data === "string" && event.data.startsWith(NEXT_PREFIX)) {
+        const range = parseNextMessage(event.data);
+        if (!range) {
+          failTransfer(transfer, "corrupt", true);
+        } else if (transfer.onNext) {
+          transfer.onNext(range);
+        } else {
+          transfer.pendingNext = range;
+        }
         return;
       }
       if (typeof event.data !== "string" || !event.data.startsWith(CREDIT_PREFIX)) {
@@ -1919,46 +2392,130 @@ export function createFileTransferManager(
     transfer.blockParts = [];
     transfer.blockReceived = 0;
     transfer.blockStart += expected;
+    const blockEnd = transfer.blockStart;
+    // Captured now: by the time the work runs, the transfer may have moved on
+    // to another range, or the download dropped back to a single source.
+    const swarm = transfer.download?.swarm ?? null;
+    const segment = transfer.segment;
 
     queueSinkWork(transfer, async (download) => {
       const block = joinParts(parts, expected);
       if ((await sha256Hex(block)) !== message.hash) {
         throw new CorruptBlockError();
       }
-      await download.sink.write(block);
-      download.blockHashes[message.index] = message.hash;
-      download.verifiedBytes += block.byteLength;
-      // Settled while this block was in flight — cancelled, dismissed, revoked.
-      // `queueSinkWork` only checks before work starts, and this block must
-      // not record progress for, or re-offer, a download that has ended.
-      if (download.settled || downloads.get(item.id) !== download) {
+      if (!swarm) {
+        await download.sink.write(block);
+        download.blockHashes[message.index] = message.hash;
+        download.verifiedBytes += block.byteLength;
+        if (!recordWritten(item, download)) {
+          return;
+        }
+        sendCredit(transfer, download.verifiedBytes);
         return;
       }
-      if (item.status === "transferring" || item.status === "connecting") {
-        item.verifiedBytes = download.verifiedBytes;
-        emitSoon();
+
+      if (download.swarm !== swarm) {
+        // The parallel download was torn down; what it fetched isn't needed.
+        return;
       }
-      if (download.key && resumeStore && !disposed) {
-        // The store decides how much of this is durable; a reload resumes from
-        // whatever it recorded, never from what merely arrived. A manager that
-        // was disposed mid-block records nothing: its sink is already aborted,
-        // so those bytes are not there to resume from.
-        void Promise.resolve(
-          resumeStore.checkpoint(download.key, {
-            verifiedBytes: download.verifiedBytes,
-            blockHashes: download.blockHashes,
-          }),
-        ).catch(() => {});
+      const ready = swarm.scheduler.deliver(transfer.id, message.index, block, message.hash);
+      for (const entry of ready) {
+        await download.sink.write(entry.bytes);
+        download.blockHashes[entry.index] = entry.hash;
+        download.verifiedBytes += entry.bytes.byteLength;
       }
-      refreshPartialSeed(item, download);
-      if (transfer.flow && transfer.channel?.readyState === "open") {
-        // Only what the sink has taken, so the sender's window bounds this
-        // device's memory rather than trailing it.
-        transfer.channel.send(
-          JSON.stringify({ t: "credit", b: download.verifiedBytes }),
-        );
+      if (ready.length > 0 && !recordWritten(item, download)) {
+        return;
+      }
+      if (download.swarm !== swarm) {
+        return;
+      }
+      // A source that has since closed still had these blocks verified, and
+      // they count — possibly as the last of the file. Only what concerns its
+      // own connection is skipped.
+      if (!transfer.closed) {
+        // Credited once verified, in memory or on disk: the sender's window
+        // bounds what is in flight, and the scheduler what waits in memory.
+        sendCredit(transfer, blockEnd);
+        if (segment && transfer.segment === segment && blockEnd >= segment.end) {
+          swarm.scheduler.finish(transfer.id);
+          transfer.segment = null;
+          // Idle by this device's choice, so not a stall.
+          if (transfer.stallTimer !== null) {
+            clearTimeout(transfer.stallTimer);
+            transfer.stallTimer = null;
+          }
+        }
+      }
+      if (download.verifiedBytes === item.size) {
+        // Only the work that wrote the last bytes finishes the download; a
+        // duplicate block landing after it must not finish it again. A
+        // parallel finish settles the live transfers, whether or not this one
+        // is among them.
+        if (ready.length > 0 && transfer.channel) {
+          void finishReceive(transfer, transfer.channel);
+        }
+        return;
+      }
+      pumpIdle(item, download);
+      fillSwarm(item, download);
+      if (swarmStuck(item, download)) {
+        abandonSwarm(item, download, transfer);
       }
     });
+  }
+
+  /**
+   * Bookkeeping after verified blocks reach the sink: progress, a checkpoint
+   * for the store, and the growing prefix offered on. False when the download
+   * was settled meanwhile — cancelled, dismissed, revoked — and must not record
+   * progress for, or re-offer, a download that has ended.
+   */
+  function recordWritten(item: FileItem, download: Download) {
+    // `queueSinkWork` only checks before work starts, so check again.
+    if (download.settled || downloads.get(item.id) !== download) {
+      return false;
+    }
+    if (item.status === "transferring" || item.status === "connecting") {
+      item.verifiedBytes = download.verifiedBytes;
+      emitSoon();
+    }
+    if (download.key && resumeStore && !disposed) {
+      // The store decides how much of this is durable; a reload resumes from
+      // whatever it recorded, never from what merely arrived. A manager that
+      // was disposed mid-block records nothing: its sink is already aborted,
+      // so those bytes are not there to resume from.
+      void Promise.resolve(
+        resumeStore.checkpoint(download.key, {
+          verifiedBytes: download.verifiedBytes,
+          blockHashes: download.blockHashes,
+        }),
+      ).catch(() => {});
+    }
+    refreshPartialSeed(item, download);
+    return true;
+  }
+
+  /** In flow mode, tells the sender how far it has been credited. */
+  function sendCredit(transfer: Transfer, bytes: number) {
+    if (transfer.flow && transfer.channel?.readyState === "open") {
+      // Only what this device has taken, so the sender's window bounds this
+      // device's memory rather than trailing it.
+      transfer.channel.send(JSON.stringify({ t: "credit", b: bytes }));
+    }
+  }
+
+  /**
+   * A parallel download that can't go on as one: every source stopped, or
+   * none can serve what is left. Its other transfers are let go, what waited
+   * in memory is dropped — the sink keeps everything up to the head — and the
+   * download settles through the ordinary path, which hands it to whichever
+   * single peer can continue, or fails it.
+   */
+  function abandonSwarm(item: FileItem, download: Download, via: Transfer) {
+    download.swarm = null;
+    stopReceives(item, "Switching to another device.");
+    settleReceiveFailure(item, download, via, "stalled", MESSAGES.stalled);
   }
 
   async function finishReceive(transfer: Transfer, channel: RTCDataChannel) {
@@ -1966,33 +2523,48 @@ export function createFileTransferManager(
     if (!download) {
       return;
     }
-    transfer.finishing = true;
-    // Committing the file is this device's work, not the sender's silence.
-    if (transfer.stallTimer !== null) {
-      clearTimeout(transfer.stallTimer);
-      transfer.stallTimer = null;
+    // A parallel download finishes once, whichever source sent the last
+    // block, and its transfers settle together.
+    const parallel = download.swarm !== null;
+    const finishing = parallel ? receiveTransfers(transfer.itemId) : [transfer];
+    for (const each of finishing) {
+      each.finishing = true;
+      // Committing the file is this device's work, not the sender's silence.
+      if (each.stallTimer !== null) {
+        clearTimeout(each.stallTimer);
+        each.stallTimer = null;
+      }
     }
     await download.writes;
     const item = items.get(transfer.itemId);
-    if (transfer.closed || download.settled || !item) {
+    if ((!parallel && transfer.closed) || download.settled || !item) {
       return;
     }
+    const fail = (code: Exclude<FailureCode, "remote-canceled">) => {
+      if (!parallel) {
+        failTransfer(transfer, code, true);
+        return;
+      }
+      download.swarm = null;
+      stopReceives(item, MESSAGES[code]);
+      settleReceiveFailure(item, download, transfer, code, MESSAGES[code]);
+    };
     if (transfer.blocks && download.verifiedBytes !== item.size) {
-      failTransfer(transfer, "corrupt", true);
+      fail("corrupt");
       return;
     }
     // Every block matched the hash sent beside it; this checks those hashes
     // against the digest that came over signaling, a different path entirely.
     if (transfer.blocks && item.digest) {
       const digest = await digestOfBlocks(download.blockHashes);
-      if (transfer.closed || download.settled) {
+      if ((!parallel && transfer.closed) || download.settled) {
         return;
       }
       if (digest !== item.digest) {
         // Not the file that was offered, and not a prefix of it either: a
         // reload must not resume from what was kept, nor a peer be served it.
         forgetStored(item);
-        failTransfer(transfer, "digest-mismatch", true);
+        fail("digest-mismatch");
         return;
       }
     }
@@ -2002,7 +2574,7 @@ export function createFileTransferManager(
     try {
       result = await download.sink.close();
     } catch {
-      failTransfer(transfer, "write-error", true);
+      fail("write-error");
       return;
     }
     // Every byte passed on the way in, but the file handed back is not all of
@@ -2010,7 +2582,7 @@ export function createFileTransferManager(
     // to resume from either.
     if (result instanceof Blob && result.size !== item.size && !download.settled) {
       forgetStored(item);
-      failTransfer(transfer, "write-error", true);
+      fail("write-error");
       return;
     }
     // Until close resolves the download stays abortable, so a cancel during
@@ -2019,9 +2591,10 @@ export function createFileTransferManager(
       return;
     }
     download.settled = true;
+    download.swarm = null;
     downloads.delete(item.id);
     handoffs.delete(item.id);
-    if (transfer.closed || items.get(item.id) !== item) {
+    if ((!parallel && transfer.closed) || items.get(item.id) !== item) {
       return;
     }
 
@@ -2046,16 +2619,16 @@ export function createFileTransferManager(
     item.resumableBytes = undefined;
     clearRate(item);
 
-    if (channel.readyState === "open") {
-      channel.send(ACK_MESSAGE);
-      // The sender closes on ack; close ourselves if it never does. Reusing
-      // the stall slot means closeTransfer and dispose clear this timer too.
-      transfer.stallTimer = setTimeout(
-        () => closeTransfer(transfer),
-        RECEIVER_CLOSE_GRACE_MS,
-      );
-    } else {
-      closeTransfer(transfer);
+    for (const each of finishing) {
+      const open = each === transfer ? channel : each.channel;
+      if (!each.closed && open?.readyState === "open") {
+        open.send(ACK_MESSAGE);
+        // The sender closes on ack; close ourselves if it never does. Reusing
+        // the stall slot means closeTransfer and dispose clear this timer too.
+        each.stallTimer = setTimeout(() => closeTransfer(each), RECEIVER_CLOSE_GRACE_MS);
+      } else {
+        closeTransfer(each);
+      }
     }
     emit();
     onNotice({ type: "received", item: { ...item } });
@@ -2071,7 +2644,8 @@ export function createFileTransferManager(
   function handlePart(transfer: Transfer, item: FileItem, at: number) {
     const source = item.sources?.find(
       (candidate) =>
-        candidate.peerId === transfer.remotePeer && candidate.offerId === item.offerId,
+        candidate.peerId === transfer.remotePeer &&
+        candidate.offerId === transfer.sourceOfferId,
     );
     if (source) {
       source.have = Math.max(0, Math.min(at, item.size));
@@ -2090,6 +2664,19 @@ export function createFileTransferManager(
       }
 
       if (typeof event.data === "string") {
+        if (transfer.ranged && event.data.startsWith(SEG_PREFIX)) {
+          // The sender's word that a range is complete. The blocks are what
+          // prove it, and the last one's hash may already have moved this
+          // transfer on to its next range, so only a malformed one is wrong.
+          if (parseSegMessage(event.data) === null) {
+            failTransfer(transfer, "corrupt", true);
+          }
+          return;
+        }
+        if (transfer.ranged && event.data === DONE_MESSAGE) {
+          failTransfer(transfer, "corrupt", true);
+          return;
+        }
         if (transfer.blocks && event.data.startsWith(PART_PREFIX)) {
           const at = parsePartMessage(event.data);
           if (at !== null) {
@@ -2114,9 +2701,16 @@ export function createFileTransferManager(
 
       const chunk = new Uint8Array(event.data);
       transfer.received += chunk.byteLength;
-      if (transfer.received > item.size) {
+      transfer.moved += chunk.byteLength;
+      // A ranged transfer gets exactly its range, and nothing while idle.
+      const limit = transfer.ranged ? (transfer.segment?.end ?? 0) : item.size;
+      if (transfer.received > limit) {
         failTransfer(transfer, "overflow", true);
         return;
+      }
+      const swarm = transfer.download?.swarm;
+      if (swarm) {
+        swarm.arrived += chunk.byteLength;
       }
       if (transfer.blocks) {
         transfer.blockReceived += chunk.byteLength;
@@ -2128,9 +2722,8 @@ export function createFileTransferManager(
       } else {
         queueSinkWork(transfer, (download) => download.sink.write(chunk));
       }
-      item.bytes = transfer.received;
       item.status = "transferring";
-      sampleRate(transfer, item);
+      noteProgress(item);
       touch(transfer);
       emitSoon();
     });
@@ -2384,6 +2977,20 @@ export function createFileTransferManager(
     emit();
   }
 
+  /**
+   * A running parallel download hears of a new source, or more held by one it
+   * knows: give idle transfers work, and open one to the newcomer if there is
+   * room.
+   */
+  function recruit(item: FileItem) {
+    const download = downloads.get(item.id);
+    if (!download?.swarm || download.settled) {
+      return;
+    }
+    pumpIdle(item, download);
+    fillSwarm(item, download);
+  }
+
   function handleOffer(from: PeerId, offer: FileOffer) {
     if (offer.size <= 0 || offer.size > limits.maxFileBytes) {
       return;
@@ -2426,6 +3033,10 @@ export function createFileTransferManager(
         existing.errorCode = undefined;
         emit();
       }
+      // A peer that came back, or now holds more, may have work to do.
+      if (existing.direction === "incoming") {
+        recruit(existing);
+      }
       return;
     }
 
@@ -2445,6 +3056,7 @@ export function createFileTransferManager(
           ...(offer.caps && { caps: offer.caps }),
         },
       ];
+      recruit(held);
       emit();
       return;
     }

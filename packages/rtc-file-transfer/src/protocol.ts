@@ -19,14 +19,21 @@ export type PeerId = string;
  *   when it runs out; the receiver keeps what arrived and continues from
  *   another peer. Requires `blocks` and `resume`, which are what make a prefix
  *   verifiable and a continuation possible.
+ * - `range`: the sender honors `end` on `file-request`, serving `[offset, end)`
+ *   and then `{"t":"seg","b":end}`, and keeps the channel open for the
+ *   receiver's `{"t":"next","o":…,"e":…}` asking for another range. That is
+ *   what lets a receiver pull different parts of one file from several peers
+ *   at once over one connection each. Requires `blocks`, `resume`, `flow` and
+ *   `partial`.
  */
-export type Capability = "blocks" | "resume" | "flow" | "partial";
+export type Capability = "blocks" | "resume" | "flow" | "partial" | "range";
 
 export const CAPABILITIES: readonly Capability[] = [
   "blocks",
   "resume",
   "flow",
   "partial",
+  "range",
 ];
 
 /** Size of a verified block. Resume offsets fall on these boundaries. */
@@ -107,6 +114,11 @@ export type FileSignal =
       caps?: Capability[];
       /** Resume from this byte. Only sent to senders that advertise `resume`. */
       offset?: number;
+      /**
+       * Stop at this byte, and keep the channel open for more ranges. Only
+       * sent to senders that advertise `range`.
+       */
+      end?: number;
     }
   | { type: "rtc-description"; transferId: string; description: RtcDescription }
   | { type: "rtc-candidate"; transferId: string; candidate: RtcCandidate }

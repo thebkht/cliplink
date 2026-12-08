@@ -10,6 +10,7 @@ export {
   type OfferEntry,
   type OfferOptions,
   type OfferRejection,
+  type IncomingTransfer,
   type OutgoingTransfer,
   type RequestOptions,
   // The README tells consumers to write their own store; without these three
