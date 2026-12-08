@@ -2022,7 +2022,7 @@ describe("capability announcements", () => {
     const [hello] = hellos("peer-alice");
     assert.deepEqual(
       (hello.payload as { caps?: string[] }).caps,
-      ["blocks", "resume", "flow", "partial"],
+      ["blocks", "resume", "flow", "partial", "range"],
     );
     assert.equal(
       "caps" in (hellos("peer-bob00")[0].payload as object),

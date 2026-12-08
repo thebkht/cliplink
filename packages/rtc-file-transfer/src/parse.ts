@@ -130,7 +130,7 @@ export function parseFileSignal(
         : null;
 
     case "file-request": {
-      const { offerId, transferId, offset } = input;
+      const { offerId, transferId, offset, end } = input;
       if (!isValidId(offerId) || !isValidId(transferId)) {
         return null;
       }
@@ -146,6 +146,13 @@ export function parseFileSignal(
         offset > 0 &&
         offset <= max.maxFileBytes
           ? { offset }
+          : {}),
+        // Likewise the end, against the offset and the file.
+        ...(typeof end === "number" &&
+        Number.isSafeInteger(end) &&
+        end > 0 &&
+        end <= max.maxFileBytes
+          ? { end }
           : {}),
       };
     }
