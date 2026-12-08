@@ -1332,7 +1332,7 @@ export function createFileTransferManager(
           return;
         }
       }
-      download.swarm = null;
+      retireSwarm(item, download);
       stopReceives(item, message);
     }
     settleReceiveFailure(item, download, transfer, code, message);
@@ -1969,19 +1969,14 @@ export function createFileTransferManager(
    */
   function beginReceive(item: FileItem, download: Download, keepOnFailure: boolean) {
     const offset = download.verifiedBytes;
-    let opened: boolean;
+    let opened = false;
     if (canSwarm(item, download)) {
       // The active source is what `item.caps` mirrors, and what pause and
       // failure handling ask whether a prefix can be resumed. Make it one of
       // the peers this download actually pulls from, rather than whichever
       // was heard first — that one may not even support `resume`.
-      const lead = (item.sources ?? [])
-        .filter((source) => rangeCapable(source) && source.have > offset)
-        .reduce<ItemSource | null>(
-          (best, source) => (best === null || source.have > best.have ? source : best),
-          null,
-        );
-      if (lead) {
+      const lead = bestSource(item, offset, true);
+      if (lead && rangeCapable(lead)) {
         promoteSource(item, lead);
       }
       download.swarm = {
@@ -1997,10 +1992,14 @@ export function createFileTransferManager(
       };
       opened = fillSwarm(item, download) > 0;
       if (!opened) {
-        download.swarm = null;
+        retireSwarm(item, download);
       }
     } else {
       download.swarm = null;
+    }
+    if (!download.swarm) {
+      // One source, as before — also when a swarm could open nothing, which
+      // is no reason to give up on a peer that can still send the file.
       opened = openReceive(item, download, { peerId: item.peerId, offerId: item.offerId }, null);
     }
     if (!opened) {
@@ -2321,9 +2320,10 @@ export function createFileTransferManager(
         transfer.creditedBytes = credited;
         refreshOutgoing(transfer.itemId);
         // Progress the sender can see, so a slow sink isn't read as a stall.
-        // Not once everything is sent: the ack timer has the slot then, and a
-        // trailing credit must not shorten it back to a stall.
-        if (!transfer.doneSent) {
+        // Not once everything is sent, nor while a ranged sender waits for its
+        // next range: the ack or idle timer has the slot then, and a trailing
+        // credit must not shorten it back to a stall.
+        if (!transfer.doneSent && transfer.onNext === null) {
           touch(transfer);
         }
         transfer.onCredit?.();
@@ -2519,6 +2519,25 @@ export function createFileTransferManager(
   }
 
   /**
+   * Ends a download's parallel side. Peers that failed it are remembered as
+   * failed for the handoff that may follow, so a single-source retry doesn't
+   * start with one of them.
+   */
+  function retireSwarm(item: FileItem, download: Download) {
+    const swarm = download.swarm;
+    if (!swarm) {
+      return;
+    }
+    download.swarm = null;
+    if (swarm.excluded.size > 0) {
+      const state = handoffState(item.id, download.verifiedBytes);
+      for (const peer of swarm.excluded) {
+        state.tried.add(peer);
+      }
+    }
+  }
+
+  /**
    * A parallel download that can't go on as one: every source stopped, or
    * none can serve what is left. Its other transfers are let go, what waited
    * in memory is dropped — the sink keeps everything up to the head — and the
@@ -2526,7 +2545,7 @@ export function createFileTransferManager(
    * single peer can continue, or fails it.
    */
   function abandonSwarm(item: FileItem, download: Download, via: Transfer) {
-    download.swarm = null;
+    retireSwarm(item, download);
     stopReceives(item, "Switching to another device.");
     settleReceiveFailure(item, download, via, "stalled", MESSAGES.stalled);
   }
@@ -2558,7 +2577,7 @@ export function createFileTransferManager(
         failTransfer(transfer, code, true);
         return;
       }
-      download.swarm = null;
+      retireSwarm(item, download);
       stopReceives(item, MESSAGES[code]);
       settleReceiveFailure(item, download, transfer, code, MESSAGES[code]);
     };
@@ -2754,11 +2773,39 @@ export function createFileTransferManager(
   // ---------------------------------------------------------------------------
   // Signal handling
 
-  /** The active source is always the first entry, so these stay in step. */
+  /**
+   * Makes `source` the one a download uses. It moves to the front of
+   * `sources`, so the active source is always the first entry, as documented,
+   * and `peerId`, `offerId` and `caps` stay in step with it.
+   */
   function promoteSource(item: FileItem, source: ItemSource) {
     item.peerId = source.peerId;
     item.offerId = source.offerId;
     item.caps = source.caps;
+    if (item.sources && item.sources[0] !== source && item.sources.includes(source)) {
+      item.sources = [source, ...item.sources.filter((entry) => entry !== source)];
+    }
+  }
+
+  /**
+   * The source a download should lean on: in a parallel download, the
+   * range-capable peer holding the most past what is written; otherwise
+   * whichever `pickSource` would continue from. Null when no source is any
+   * use — the caller then keeps whatever it had.
+   */
+  function bestSource(item: FileItem, from: number, parallel: boolean) {
+    if (parallel) {
+      const ranged = (item.sources ?? [])
+        .filter((source) => rangeCapable(source) && source.have > from)
+        .reduce<ItemSource | null>(
+          (best, source) => (best === null || source.have > best.have ? source : best),
+          null,
+        );
+      if (ranged) {
+        return ranged;
+      }
+    }
+    return pickSource(item, from);
   }
 
   /**
@@ -2820,7 +2867,13 @@ export function createFileTransferManager(
     if (remaining.length !== sources.length) {
       item.sources = remaining;
       if (item.peerId === from) {
-        promoteSource(item, remaining[0]);
+        // Not just the next one heard from: pause and resume read the active
+        // source's caps, so it has to be one that can carry this download.
+        const download = downloads.get(item.id);
+        const next =
+          bestSource(item, download?.verifiedBytes ?? 0, Boolean(download?.swarm)) ??
+          remaining[0];
+        promoteSource(item, next);
       }
     }
     return true;

@@ -43,6 +43,8 @@ export class FakeDataChannel extends EventTarget {
   binaryType = "blob";
   bufferedAmount = 0;
   bufferedAmountLowThreshold = 0;
+  /** Holds this channel's sends back, as a slow link would, while the rest flow. */
+  held = false;
   remote: FakeDataChannel | null = null;
   readonly net: FakeNetwork;
   private queue: Array<ArrayBuffer | string> = [];
@@ -82,7 +84,7 @@ export class FakeDataChannel extends EventTarget {
   }
 
   private flush() {
-    if (!this.net.flowing || this.readyState !== "open") {
+    if (!this.net.flowing || this.held || this.readyState !== "open") {
       return;
     }
     const wasAbove = this.bufferedAmount > this.bufferedAmountLowThreshold;
