@@ -145,9 +145,9 @@ Anything else still works the way the example above does — an adapter is a con
 | `onItemsChange(items)` | Called with a fresh snapshot whenever state changes. Progress updates are coalesced to every 100 ms. |
 | `onNotice(notice)` | `incoming-offer`, `received`, or `failed` with a `code`. |
 | `iceServers` | Defaults to public Google and Cloudflare STUN servers. Add a TURN server for restrictive networks. Pass a function instead of an array and it is called for each connection, so short-lived TURN credentials can be refreshed — see [ICE servers](#ice-servers). |
-| `limits` | Any of `maxFileBytes` (64 GiB), `maxMemoryBytes` (500 MB), `chunkBytes` (64 KB), `bufferHighBytes` (4 MB), `bufferLowBytes` (1 MB), `windowBytes` (16 MB), `stallMs` (20 s), `iceRestartMs` (8 s), `maxItems` (20). |
+| `limits` | Any of `maxFileBytes` (64 GiB), `maxMemoryBytes` (500 MB), `chunkBytes` (64 KB), `bufferHighBytes` (4 MB), `bufferLowBytes` (1 MB), `windowBytes` (16 MB), `stallMs` (20 s), `iceRestartMs` (8 s), `maxItems` (20), and for [parallel downloads](#downloading-from-several-peers-at-once) `maxSources` (3), `segmentBytes` (8 MB), `minParallelBytes` (32 MB) and `maxBufferBytes` (64 MB). |
 | `createId` | Id generator for offers and transfers. |
-| `capabilities` | Protocol features to advertise: `blocks`, `resume`, `flow` and `partial`. Defaults to all of them where `crypto.subtle` exists. Pass `[]` to behave exactly like a v1 peer. |
+| `capabilities` | Protocol features to advertise: `blocks`, `resume`, `flow`, `partial` and `range`. Defaults to all of them where `crypto.subtle` exists. Pass `[]` to behave exactly like a v1 peer. |
 | `createPeerConnection` | For environments without a global `RTCPeerConnection`, such as Node with a WebRTC polyfill. |
 | `resume` | A `ResumeProvider` that keeps partial downloads across page loads. `opfsResume()` from `/sinks` is one. |
 | `keepReceived` | Keep a finished download in the `resume` store instead of deleting it, so `seed` can pass it on. See [Passing a file on](#passing-a-file-on). |
@@ -163,7 +163,7 @@ With `digest: true`, each file is hashed in the background and the offer is re-a
 
 `offerFiles` returns `{ offered, rejected }`. Each rejection is `{ file, code: "empty" | "too-large", limit }`.
 
-While an incoming item is `transferring`, it also carries `bytesPerSecond` (a smoothed rate) and `etaMs`. Both are cleared when the transfer ends.
+While an incoming item is `transferring`, it also carries `bytesPerSecond` (a smoothed rate) and `etaMs`, and `incomingTransfers`: one `{ peerId, bytes, bytesPerSecond }` entry per peer the download is pulling from. All three are cleared when the transfer ends.
 
 ### Progress on a file you are sending
 
@@ -286,6 +286,18 @@ With `seedWhileDownloading` (on by default), a stored download starts offering i
 
 The store grows with every file this device keeps. What is worth keeping, and for how long, is the application's call: `opfsResume`'s `tag` records what a file belongs to, `list` returns every file with its `meta.ts`, and `forget` removes one.
 
+### Downloading from several peers at once
+
+When more than one peer offers the same content, a download of a large enough file pulls different parts of it from up to `limits.maxSources` (3) of them at once. Nothing has to be turned on: it happens when the file is at least `minParallelBytes` (32 MB) and at least two of its sources support the `range` capability. Otherwise — one source, a smaller file, or older peers — the download runs from one peer exactly as before.
+
+Each source gets one connection and is asked for `segmentBytes` (8 MB) at a time over it, the next range as soon as it finishes one, so the handshake is paid once per peer rather than once per range. Sinks stay append-only: blocks that arrive ahead of the write position wait in memory until the gap before them closes, and no source is given work more than `maxBufferBytes` (64 MB) past that position, which bounds the memory a download holds on top of what its sink queues. Resume state is still a prefix, so stores written for 1.3 work unchanged.
+
+A source that fails, stalls or runs out stops on its own: what it had not delivered goes back to be fetched by whichever source is free first, ahead of new work, and the download carries on without a notice. A peer that starts offering the file mid-download is brought in. Only when no source can make progress does the download fall back to the ordinary [handoff](#passing-a-file-on). `pause` and `cancel` stop every source at once.
+
+`item.incomingTransfers` has one entry per source while it runs, so a UI can say "from 3 devices". Every block is still checked against its hash, and the whole file against its `digest`, whoever sent which part.
+
+It pays when the bottleneck is each sender's upload — phones, home connections, TURN relays — rather than the receiver's own download. Set `maxSources: 1` to turn it off.
+
 ### Playing while it downloads
 
 A stored file is on disk in parts, and `read(key)` returns its verified prefix as a Blob. To play a video before it has finished, answer a media element's Range requests out of that prefix — from a service worker, typically. `prefixRange` from `/sinks` is the arithmetic:
@@ -330,6 +342,7 @@ Newer peers negotiate optional features through fields that v1 peers never send 
 - With `blocks`, the sender follows every `BLOCK_BYTES` (1 MiB) of data with the string `{"t":"block","i":<index>,"h":"<sha256 hex>"}`. The receiver checks each block before writing it to the sink.
 - With `resume` (which requires `blocks`), `file-request.offset` asks the sender to start at a block boundary.
 - With `flow` (which also requires `blocks`), the receiver answers each verified block with `{"t":"credit","b":<bytes committed>}`, and the sender stops once it is `windowBytes` ahead of that. Peers without it ignore the message and rely on `bufferedAmount` alone.
+- With `range` (which requires `blocks`, `resume`, `flow` and `partial`), `file-request.end` asks for `[offset, end)` only. The sender follows the range with `{"t":"seg","b":<end>}` and keeps the channel open, and the receiver asks for another with `{"t":"next","o":<start>,"e":<end>}`, or closes with `"ack"` once it needs nothing more from that peer. Ranges start on a block boundary and end on one or at the end of the file. Credits stay byte offsets into the file, so `flow` works the same within each range.
 - `hello.caps` says what a peer supports before any offer is made. Offers are broadcast, so it is the only way a sender learns who can take a partial one.
 - With `partial` (which requires `blocks` and `resume`), an offer's `have` says how much of the file the sender holds, and the sender ends with `{"t":"part","b":<bytes>}` instead of `"done"` when it runs out. The receiver keeps what arrived and continues elsewhere. A partial offer is only ever sent to a peer whose `hello` listed `partial`, and a peer without it is never sent a `part`.
 
@@ -356,7 +369,7 @@ Worth knowing before you pick this:
 - **NAT traversal.** The defaults are STUN only. Behind symmetric NAT a connection needs a TURN relay, which you supply through `iceServers` and pay bandwidth for. A dropped connection is restarted once; a network that never had a path is not made to have one.
 - **The tab has to stay open.** Closing or reloading a page closes its peer connections. Resume survives that only with a `ResumeProvider`, and only on the receiving side; the sender has to still be there, holding the same file.
 - **Mobile backgrounding.** A hidden page can be frozen or discarded, which stops a transfer. Desktop Chrome exempts pages with an open data channel from intensive throttling, so the stall timer keeps working there.
-- **Throughput is SCTP's.** One congestion window per association, and a user-space stack on both ends. This package can't make a data channel faster than the browser makes it.
+- **Throughput is SCTP's.** One congestion window per association, and a user-space stack on both ends. This package can't make a data channel faster than the browser makes it. Pulling from several peers at once adds their upload speeds together, but not past the receiver's own download, and a slow source at the write position holds the others back once the buffer ahead of it is full — until it stalls and its range moves on.
 - **Integrity is not authenticity.** Block hashes ride the same channel as the bytes. A `digest` moves the check onto your signaling path, so it is only as good as your trust in that path. See [Verifying the whole file](#verifying-the-whole-file).
 - **No room auth or encryption beyond DTLS.** Who may join, and who may offer what, belongs to your signaling layer.
 - **Node** needs a WebRTC implementation passed through `createPeerConnection`.

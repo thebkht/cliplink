@@ -28,6 +28,20 @@ export type TransferLimits = {
   windowBytes: number;
   /** Idle incoming items beyond this count are evicted, oldest first. */
   maxItems: number;
+  /**
+   * Most peers one download pulls from at once, when several offer the file
+   * and all of them support `range`. `1` turns parallel downloads off.
+   */
+  maxSources: number;
+  /** Size of the range each source is asked for at a time, in a parallel download. */
+  segmentBytes: number;
+  /** Smallest file worth downloading from several peers at once. */
+  minParallelBytes: number;
+  /**
+   * Most bytes a parallel download holds in memory ahead of what it has
+   * written. Sources only work this far past the write position.
+   */
+  maxBufferBytes: number;
 };
 
 export const DEFAULT_LIMITS: TransferLimits = {
@@ -40,6 +54,10 @@ export const DEFAULT_LIMITS: TransferLimits = {
   iceRestartMs: 8_000,
   windowBytes: 16 * 1024 * 1024,
   maxItems: 20,
+  maxSources: 3,
+  segmentBytes: 8 * 1024 * 1024,
+  minParallelBytes: 32 * 1024 * 1024,
+  maxBufferBytes: 64 * 1024 * 1024,
 };
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
