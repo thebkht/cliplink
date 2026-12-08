@@ -267,6 +267,42 @@ describe("parallel download", () => {
     assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
   });
 
+  it("can pause a parallel download whose first source can't resume", async () => {
+    bus = new FakeSignaling();
+    const source = randomBytes(8 * MB);
+    // Carol hashes blocks but can't resume; Alice and Bob can do everything.
+    const seeders = [
+      bus.addPeer("peer-carol", { limits: LIMITS, capabilities: ["blocks"] }),
+      bus.addPeer("peer-alice", { limits: LIMITS }),
+      bus.addPeer("peer-bob00", { limits: LIMITS }),
+    ];
+    for (const peer of seeders) {
+      peer.manager.offerFiles([new File([source], "big.bin")], { digest: true });
+    }
+    await waitFor(() => seeders.every((peer) => outgoing(peer).digest !== undefined), 10_000);
+    const dave = bus.addPeer("peer-dave0", { limits: LIMITS });
+    // Carol is heard first, so hers is the active source to begin with.
+    seeders[0].manager.announce();
+    await waitFor(() => incoming(dave).length === 1, 5_000);
+    seeders[1].manager.announce();
+    seeders[2].manager.announce();
+    await waitFor(() => incoming(dave)[0].sources?.length === 3, 5_000);
+    assert.equal(incoming(dave)[0].peerId, "peer-carol");
+
+    bus.net.pauseAfterBytes = 3 * MB;
+    const id = incoming(dave)[0].id;
+    dave.manager.request(id);
+    await waitFor(() => !bus.net.flowing, 10_000);
+    assert.equal(dave.manager.pause(id), true, "the sources in use can resume");
+    await waitFor(() => incoming(dave)[0].status === "paused", 5_000);
+    assert.ok((incoming(dave)[0].resumableBytes ?? 0) > 0, "kept what was written");
+
+    bus.net.setFlowing(true);
+    assert.equal(dave.manager.resume(id), true);
+    await waitFor(() => received(dave), 20_000);
+    assert.deepEqual(await bytesOf(incoming(dave)[0]), source);
+  });
+
   it("cancels every source at once and reports it once", async () => {
     const source = randomBytes(8 * MB);
     const { dave } = await room(source, [{ id: "peer-alice" }, { id: "peer-bob00" }]);

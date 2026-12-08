@@ -1971,6 +1971,19 @@ export function createFileTransferManager(
     const offset = download.verifiedBytes;
     let opened: boolean;
     if (canSwarm(item, download)) {
+      // The active source is what `item.caps` mirrors, and what pause and
+      // failure handling ask whether a prefix can be resumed. Make it one of
+      // the peers this download actually pulls from, rather than whichever
+      // was heard first — that one may not even support `resume`.
+      const lead = (item.sources ?? [])
+        .filter((source) => rangeCapable(source) && source.have > offset)
+        .reduce<ItemSource | null>(
+          (best, source) => (best === null || source.have > best.have ? source : best),
+          null,
+        );
+      if (lead) {
+        promoteSource(item, lead);
+      }
       download.swarm = {
         scheduler: createSegmentScheduler({
           size: item.size,
